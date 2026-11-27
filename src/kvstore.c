@@ -14,6 +14,7 @@
 #include "../storage/storage.h"
 #include "kvs_parse.h"
 
+
 #include <zlib.h>
 #include <sodium.h>
 #include <sys/eventfd.h>
@@ -43,6 +44,7 @@ kvs_rbtree_t *globle_rbtree = NULL;
 kvs_hash_t *globle_hash = NULL;
 kvs_skiplist_t *globle_skiplist = NULL;
 
+kvs_conn_ctx_t kvs_ctx[1024] = {0};
 
 const char *command[] = {
     "SET","GET","DEL","MOD","EXIST",
@@ -792,9 +794,17 @@ int kvs_protocol_filter(char **tokens, char **response, size_t *resp_length, siz
         case KVS_CMD_CLEAR:{
 #if IO_URING_ADD
             skip_add_log = 1;
-#endif
+#endif      
+            if (bgsave_running()) {
+                length = sprintf(*response, "-ERR background save in progress\r\n");
+                break;
+            }
+
+            g_aof_num = 0;
+
             const char *paths[2] = { "config/add.txt", "config/full.txt" };
             int ok = 1;
+
 
             for(int k = 0; k < 2; k++){
                 int cfd = open(paths[k], O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -821,28 +831,19 @@ int kvs_protocol_filter(char **tokens, char **response, size_t *resp_length, siz
 };
 
 
-typedef struct {
-    char  *mes;
-    size_t mes_len;
-    size_t mes_size; 
-    char  *resp;  
-    size_t resp_cap;       
-} kvs_conn_ctx_t;
-kvs_conn_ctx_t kvs_ctx[1024] = {0};
-
-void kvs_conn_ctx_free(int fd){
+void kvs_conn_ctx_free(int fd)
+{
     if (fd < 0 || fd >= 1024) return;
 
-    free(kvs_ctx[fd].mes); kvs_ctx[fd].mes = NULL;
+    kvs_conn_ctx_t *conn = &kvs_ctx[fd];
+    chain_consume(&conn->input, conn->input.pending);
 
-    free(kvs_ctx[fd].resp);
-
-    kvs_ctx[fd].resp = NULL;
- 
-    kvs_ctx[fd].mes_len = 0; 
-    kvs_ctx[fd].mes_size = 0;
-    kvs_ctx[fd].resp_cap = 0;
+    free(conn->resp);
+    conn->resp = NULL;
+    conn->resp_cap = 0;
 }
+
+
 
 #if IO_URING_ADD
 static void reap_add_completions(void)
@@ -896,58 +897,13 @@ static int resp_append(char **response, size_t *response_size, size_t *total, co
 
 
 
-int kvs_protocol(int fd, char *msg, int length, char **response, size_t *response_size){ 
+int kvs_protocol(int fd, char **response, size_t *response_size){ 
 
-    if (fd < 0 || fd >= 1024 || msg == NULL || length < 0) return -1;
+    if (fd < 0 || fd >= 1024) return -1;
+
+    kvs_input_t *ctx = &kvs_ctx[fd].input;
 
     check_bgsave_done();
-
-#if REPL_MODE == 2
-    extern void master_forward_to_slave(const char *data, unsigned len);
-    if (load_saved_msg == 1) master_forward_to_slave(msg, length);
-#endif
-
-
-    if (kvs_ctx[fd].mes == NULL) {
-
-        kvs_ctx[fd].mes_size = 1024 * 64;
-        kvs_ctx[fd].mes = malloc(kvs_ctx[fd].mes_size);
-        if (kvs_ctx[fd].mes == NULL) { kvs_ctx[fd].mes_size = 0; return -1; }
-        kvs_ctx[fd].mes_len = 0;
-    }
-
-    size_t need = (size_t)length + kvs_ctx[fd].mes_len;
-
-    if (load_saved_msg == 1 && need > KVS_MAX_FRAME) {
-        fprintf(stderr, "[proto] fd=%d frame %zu > %u, drop conn\n", fd, need, (unsigned)KVS_MAX_FRAME);
-        kvs_ctx[fd].mes_len = 0;
-        return KVS_RET_DROP;
-    }
-
-    if(need > kvs_ctx[fd].mes_size){
-        size_t new_size = kvs_ctx[fd].mes_size;
-        while(need > new_size) {
-            if (new_size > SIZE_MAX / 2) {
-                new_size = need;
-                break;
-            }
-
-            new_size += new_size / 2;
-        }
-        void *ptr = realloc(kvs_ctx[fd].mes, new_size);
-        if(ptr == NULL) {
-            const char *err = "-ERR frame too large\r\n";
-            int elen = (int)strlen(err);
-            if(response != NULL && *response != NULL) memcpy(*response, err, elen);
-            kvs_ctx[fd].mes_len = 0;
-            return *response ? elen : -1;
-        }
-        kvs_ctx[fd].mes = ptr; 
-        kvs_ctx[fd].mes_size = new_size;
-    }
-    memcpy(kvs_ctx[fd].mes + kvs_ctx[fd].mes_len, msg, length);
-    kvs_ctx[fd].mes_len += (size_t)length;
-
 
 #if 0
 
@@ -1046,19 +1002,73 @@ int kvs_protocol(int fd, char *msg, int length, char **response, size_t *respons
 #else
 
     size_t total_response_len = 0;
-
-    size_t rpos = 0;      
+    
     int ret_code = 0;
-    int pr;
-    kvs_req_t req;
+    char *joined = NULL;
+    kvs_block_t *dead = NULL;
 
-    while (rpos < kvs_ctx[fd].mes_len &&
-           (kvs_ctx[fd].mes[rpos] == '\r' || kvs_ctx[fd].mes[rpos] == '\n')) rpos++;
+    while (ctx->head != NULL) {
 
-    while ((pr = kvs_parse(kvs_ctx[fd].mes + rpos, kvs_ctx[fd].mes_len - rpos, &req)) == KVS_PARSE_OK) {
+        kvs_block_t *head = ctx->head;
+        char *frame = head->data + head->begin;
 
-        char *frame = kvs_ctx[fd].mes + rpos;
+        size_t available = head->end - head->begin;
+        kvs_req_t req;
+
+        if (available > 0 && (*frame == '\r' || *frame == '\n')) {
+            chain_consume_defer(ctx, 1, &dead);
+            continue;
+        }
+
+        int rc = kvs_parse(frame, available, &req);
+
+        if (rc == KVS_PARSE_INCOMPLETE && head->next != NULL) {
+            size_t n = ctx->pending;
+            if (load_saved_msg == 1 && n > KVS_MAX_FRAME)
+                n = KVS_MAX_FRAME;
+
+            joined = malloc(n);
+            if (joined == NULL) {
+                ret_code = -2;
+                break;
+            }
+
+            size_t off = 0;
+            for (kvs_block_t *b = head; b != NULL && off < n; b = b->next) {
+                size_t take = b->end - b->begin;
+                if (take > n - off) take = n - off;
+
+                memcpy(joined + off, b->data + b->begin, take);
+                off += take;
+            }
+
+            frame = joined;
+            rc = kvs_parse(frame, off, &req);
+        }
+
+        if (rc == KVS_PARSE_INCOMPLETE) {
+            if (load_saved_msg == 1 && ctx->pending >= KVS_MAX_FRAME)
+                ret_code = KVS_RET_DROP;
+            break;  /* 半包留在链上，返回本轮已经生成的回复 */
+        }
+
+        if (rc == KVS_PARSE_ERR) {
+            static const char err[] = "-ERR protocol error\r\n";
+            if (resp_append(response, response_size, &total_response_len,
+                            err, sizeof err - 1) < 0)
+                ret_code = -2;
+
+            chain_consume_defer(ctx, ctx->pending, &dead);  /* 丢掉本轮错误输入 */
+            break;
+        }
+
         size_t packet_len = req.frame_len;
+
+#if REPL_MODE == 2
+        extern void master_forward_to_slave(const char *data, unsigned len);
+        if (load_saved_msg == 1) master_forward_to_slave(frame, (unsigned)packet_len);
+#endif
+
 
         char *tokens[3] = { req.cmd, req.argv[1], req.argv[2] };
         size_t key_len = req.argl[1];
@@ -1096,11 +1106,11 @@ int kvs_protocol(int fd, char *msg, int length, char **response, size_t *respons
         if (direct) {
             *response = resp_buf;
             *response_size = resp_cap;
-        } else {
+        }else {
             kvs_ctx[fd].resp = resp_buf;
             kvs_ctx[fd].resp_cap = resp_cap;
         }
-
+        
         if(g_repl_cmd == 1 && load_saved_msg == 1 && g_repl_collect == 1){
             int ring_ret = ringbuf_append(&g_ring, frame, packet_len);
             if(ring_ret == 0) {
@@ -1234,51 +1244,32 @@ int kvs_protocol(int fd, char *msg, int length, char **response, size_t *respons
             aof_add(frame, packet_len);
         }
 #endif
-        rpos += packet_len;
-
-        while (rpos < kvs_ctx[fd].mes_len &&
-               (kvs_ctx[fd].mes[rpos] == '\r' || kvs_ctx[fd].mes[rpos] == '\n')) rpos++;
 
         if (resp_used > 0) {
             if (direct) {
                 total_response_len += (size_t)resp_used;
             } else if (resp_append(response, response_size, &total_response_len,
-                                    kvs_ctx[fd].resp, (size_t)resp_used) < 0) {
+                                    resp_buf, (size_t)resp_used) < 0) {
                 ret_code = -2;
                 break;
             }
         }
 
+        chain_consume_defer(ctx, packet_len, &dead);
+        if (joined != NULL) {        /* 大帧：引用它的批次先落盘，再释放 */
+            aof_flush();
+            free(joined);
+            joined = NULL;
+        }
     }
-    
     aof_flush();
-
-    if (pr == KVS_PARSE_ERR && ret_code == 0) {
-        static const char err[] = "-ERR protocol error\r\n";
-        rpos = kvs_ctx[fd].mes_len;
-        resp_append(response, response_size, &total_response_len, err, sizeof err - 1);
-    }
- 
-    
-    if (rpos > 0) {
-        memmove(kvs_ctx[fd].mes, kvs_ctx[fd].mes + rpos, kvs_ctx[fd].mes_len - rpos);
-        kvs_ctx[fd].mes_len -= rpos;
-    }
-
+    free(joined);
+    joined = NULL;
+    while (dead != NULL) { kvs_block_t *next = dead->next; free(dead); dead = next; }
 
 #endif
-    if (kvs_ctx[fd].mes_len == 0 && kvs_ctx[fd].mes_size > 64 * 1024) {
-        void *p = realloc(kvs_ctx[fd].mes, 64 * 1024);
-        if (p) { kvs_ctx[fd].mes = p; kvs_ctx[fd].mes_size = 64 * 1024; }
-    }
 
-    if (kvs_ctx[fd].resp != NULL && kvs_ctx[fd].resp_cap > 64 * 1024) {
-        void *p = realloc(kvs_ctx[fd].resp, 1024);
-        if (p) { kvs_ctx[fd].resp = p; kvs_ctx[fd].resp_cap = 1024; }
-    }
-
-    if (ret_code != 0) return ret_code;
-    return (int)total_response_len;
+    return ret_code != 0 ? ret_code : (int)total_response_len;
 }
 
 
@@ -1406,12 +1397,32 @@ int kvs_add_read(void){
             break;
         }
 
-        kvs_protocol(fd, p + 4, (int)plen, &replay_response, &replay_response_size);
+        if (replay_response == NULL) {
+            replay_response = malloc(1024);
+            if (replay_response == NULL) {
+                fprintf(stderr, "[load] cannot allocate replay response\n");
+                break;
+            }
+            replay_response_size = 1024;
+        }
+
+        char *tokens[3] = { req.cmd, req.argv[1], req.argv[2] };
+        size_t key_len = req.argl[1];
+        size_t value_len = req.argl[2];
+
+        int used = kvs_protocol_filter(tokens, &replay_response,
+                                    &replay_response_size,
+                                    &key_len, &value_len);
+        if (used <= 0 || replay_response[0] == '-') {
+            fprintf(stderr, "[load] command %s failed at offset %zu\n",
+                    req.cmd, (size_t)(p - addr));
+            break;
+        }
+
         p += 4 + plen;
         replayed++;
     }
 
-    kvs_conn_ctx_free(fd);
     free(replay_response);
     load_saved_msg = 1;
     munmap(addr, len);
@@ -1514,7 +1525,7 @@ void kvs_full_read(void) {
 
         uint32_t klen; uint32_t vlen;
         memcpy(&klen, p, 4);
-        if (klen == 0 || (size_t)(end - p) < (size_t)4 + klen + 4) {
+        if ((size_t)(end - p) < (size_t)4 + klen + 4) {
             fprintf(stderr, "[load] bad klen=%u at %zu, stop\n", klen, (size_t)(p - addr));
             goto out;
         }

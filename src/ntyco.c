@@ -3,6 +3,7 @@
 #include "kvstore.h"
 #include "rdma.h"
 #include "load_conf.h"
+#include "chain_buffer.h"
 
  #include "../libbpf-bootstrap/examples/c/resp_capture.h"
 
@@ -150,7 +151,7 @@ static void repl_sender_func(void *arg)
 
         if (!g_repl_collect) {
             fprintf(stderr, "[repl] ringbuf overflow, drop replica, need full resync\n");
-            break;                      // �������oޒȦ��
+            break;
         }
 
         char *p;
@@ -704,84 +705,77 @@ int kvs_sync(void){//recv SYNC
 
 void read_func(void *arg){
     int cli_fd = *(int *)arg;
-
+    
     free(arg);
 
-    if(cli_fd < 0){
+    if(cli_fd < 0 || cli_fd >= 1024){
         perror("read arg error");
         return ;
     }
-    char *buf = NULL; char *response = NULL;
 
-    size_t response_cap = 1024 * 64;
-    buf = calloc(1, 64 * 1024);
+    char *response = NULL;
+
+    size_t response_cap = 1024;
     response = calloc(1, response_cap);
     
 
-    if (!buf || !response) {
+    if (!response) {
         nty_close(cli_fd);
-
-        free(buf); 
         free(response);
-        
-        buf = NULL; 
         response = NULL;
         return ;
     }
 
 #if EBPF
     send_resp_t *sr = calloc(1, sizeof(send_resp_t));;
-    if(!sr) { free(buf); free(response); nty_close(cli_fd); return; }
+    if(!sr) { free(response); nty_close(cli_fd); return; }
     sr->fd = cli_fd;
 #endif
-    while(1){
 
-        int recv_len = recv(cli_fd, buf, 64 * 1024 - 1, 0);
+    char buf[1024];
 
-        if (recv_len == 0) { 
+    for (;;){
+        
+        ssize_t recv_len = recv(cli_fd, buf, sizeof buf, 0);
+
+        if (recv_len <= 0) { 
 #if EBPF
             resp_capture_poll(0); 
 #endif
-            break; 
-        }
-
-        if (recv_len < 0) {
-#if EBPF
-            resp_capture_poll(0);
-#endif
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            perror("nty_recv");
+            if (recv_len == 0) break;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; 
+            perror("recv");
             break;
         }
 
-        int length = kvs_protocol(cli_fd, buf, recv_len, &response, &response_cap);
+        for (ssize_t i = 0; i < recv_len; i++) {
+            if (chain_append_byte(&kvs_ctx[cli_fd].input, buf[i]) < 0) goto out;
+        }
+
+        int length = kvs_protocol(cli_fd, &response, &response_cap);
+        
 #if EBPF
         resp_capture_poll(0);
 #endif
-        if (length < 0) {
+        if (length < 0) break;
+        
+        if (length == 0) continue;
+
+        size_t off = 0;
+        while (off < (size_t)length) {
+            ssize_t n = nty_send(cli_fd, response + off, (size_t)length - off, 0);
+
+            if (n > 0) {
+                off += (size_t)n;
+                continue;
+            }
+
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+
             goto out;
         }
-
-        if(length > 0){
-
-            size_t off = 0;
-            while (off < (size_t)length) {
-                ssize_t n = nty_send(cli_fd, response + off, (size_t)length - off, 0);
-
-                if (n > 0) {
-                    off += (size_t)n;
-                    continue;
-                }
-
-                if (n < 0 && errno == EINTR) {
-                    continue;
-                }
-
-                goto out;
-            }
-        }
-
-        
 
     }
 
@@ -800,8 +794,7 @@ out:
     kvs_conn_ctx_free(cli_fd);
     nty_close(cli_fd);
 
-    free(buf);      buf = NULL;
-    free(response); response = NULL;
+    free(response);
     return ;
 }
 

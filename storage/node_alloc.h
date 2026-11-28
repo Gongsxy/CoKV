@@ -3,10 +3,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "alloc_conf.h"
 
 #ifndef USE_SLAB
-#define USE_SLAB (!USE_JEMALLOC)
+#define USE_SLAB 0
 #endif
 
 #define KVS_CLS_MALLOC  0xFF       

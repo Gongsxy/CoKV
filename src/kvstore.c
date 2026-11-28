@@ -27,6 +27,19 @@
 #include <sched.h>
 #include "../storage/node_alloc.h" 
 
+
+/*
+static int mem_ledger(char *out, size_t cap)
+{
+    struct mallinfo mi = mallinfo();
+    int n = snprintf(out, cap, " uordblks=%d fordblks=%d hblkhd=%d",
+                     mi.uordblks, mi.fordblks, mi.hblkhd);
+    if (n < 0) return 0;
+    return ((size_t)n < cap) ? n : (int)cap - 1;
+}
+*/
+
+
 #define PUT_LIT(dst,src)(memcpy(dst, src, sizeof(src) - 1), (int)(sizeof(src) - 1))
 
 #define IO_URING_ADD        0
@@ -263,15 +276,6 @@ static int pwrite_all(int fd, const char *buf, size_t len) {
 
 
 static void bgsave_child(const char *tmp_path) {// full save for child
-
-
-    // cpu_set_t set;
-    // CPU_ZERO(&set);
-    // long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    // for (long c = 0; c < ncpu; c++) CPU_SET(c, &set);
-    // sched_setaffinity(0, sizeof(set), &set);
-
-
 
 
     signal(SIGTERM, SIG_DFL);
@@ -724,7 +728,6 @@ int kvs_protocol_filter(char **tokens, char **response, size_t *resp_length, siz
         }
         case KVS_CMD_QUIT:{
             length = sprintf(*response,"+OK\r\n");
-            break;
         }
         case KVS_CMD_SYNC:{
             extern int kvs_sync(void);
@@ -758,6 +761,8 @@ int kvs_protocol_filter(char **tokens, char **response, size_t *resp_length, siz
             } else {
                 length = sprintf(*response, "+storage:unknown");
             }
+
+            // length += mem_ledger(*response + length, *resp_length - length - 3);
             length += kvs_node_pool_info(*response + length, *resp_length - length - 3);
             length += sprintf(*response + length, "\r\n");
             break;
@@ -868,12 +873,19 @@ static void reap_add_completions(void)
 }
 #endif
 
+static unsigned long long repl_enqueues = 0;
+static unsigned long long repl_wakeups = 0;
+
+
+
 
 void ringbuf_repl_notify(void){
     if(g_sender_waiting){
         g_sender_waiting = 0;
         uint64_t one = 1;
-        if (write(g_repl_efd, &one, sizeof(one)) < 0) {}
+        // if (write(g_repl_efd, &one, sizeof(one)) < 0) {}
+        if (write(g_repl_efd, &one, sizeof one) == (ssize_t)sizeof one)
+            repl_wakeups++;
     }
 }
 
@@ -1049,7 +1061,7 @@ int kvs_protocol(int fd, char **response, size_t *response_size){
         if (rc == KVS_PARSE_INCOMPLETE) {
             if (load_saved_msg == 1 && ctx->pending >= KVS_MAX_FRAME)
                 ret_code = KVS_RET_DROP;
-            break;  /* 半包留在链上，返回本轮已经生成的回复 */
+            break;  
         }
 
         if (rc == KVS_PARSE_ERR) {
@@ -1058,7 +1070,7 @@ int kvs_protocol(int fd, char **response, size_t *response_size){
                             err, sizeof err - 1) < 0)
                 ret_code = -2;
 
-            chain_consume_defer(ctx, ctx->pending, &dead);  /* 丢掉本轮错误输入 */
+            chain_consume_defer(ctx, ctx->pending, &dead);  
             break;
         }
 
@@ -1114,7 +1126,26 @@ int kvs_protocol(int fd, char **response, size_t *response_size){
         if(g_repl_cmd == 1 && load_saved_msg == 1 && g_repl_collect == 1){
             int ring_ret = ringbuf_append(&g_ring, frame, packet_len);
             if(ring_ret == 0) {
+                repl_enqueues++;
+
+
+
                 ringbuf_repl_notify();
+
+
+
+                if (repl_enqueues == 100000) {
+                    fprintf(stderr,
+                            "[repl-stat] enqueues=%llu wakeups=%llu ratio=%.2f%%\n",
+                            repl_enqueues, repl_wakeups,
+                            100.0 * repl_wakeups / repl_enqueues);
+
+                    repl_enqueues = 0;
+                    repl_wakeups = 0;
+                }
+
+
+
             }else if (ring_ret == -2) {
                 fprintf(stderr, "[repl] ringbuf full, replica needs full resync\n");
                 g_repl_collect = 0;
@@ -1666,7 +1697,7 @@ int main(int argc, char const *argv[]){
     if (!loaded && server_cfg.full_save == 1) kvs_full_read();
     
 
-    rdma_init(&gr);
+    // rdma_init(&gr);
 
     kvs_heap_compact();
     

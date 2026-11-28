@@ -5,7 +5,7 @@
 #include "load_conf.h"
 #include "chain_buffer.h"
 
- #include "../libbpf-bootstrap/examples/c/resp_capture.h"
+#include "../libbpf-bootstrap/examples/c/resp_capture.h"
 
 #include "../storage/storage.h"
 #include "ringbuf.h"
@@ -136,6 +136,7 @@ out:
 
 
 static unsigned g_repl_epoch = 0;
+
 static void repl_sender_func(void *arg)
 {   
     unsigned my_epoch = (unsigned)(uintptr_t)arg;
@@ -187,7 +188,7 @@ static void repl_sender_func(void *arg)
         break;
     }
 
-    if (g_repl_epoch == my_epoch) {              // ֻ���Լ�߀�ǬF�β�����
+    if (g_repl_epoch == my_epoch) {              
         if (g_slave.fd == fd) {
             nty_close(fd);
             g_slave.fd = -1;
@@ -391,12 +392,14 @@ void sendfile_full_sync(void *arg){
     int fd = -1;
     int file_fd = -1;
 
+#if !EBPF
+    unsigned my_epoch = ++g_repl_epoch;  
+#endif
 
 
     if (g_slave.fd >= 0) nty_close(g_slave.fd);
     g_slave.fd = -1;
 
-    unsigned my_epoch = ++g_repl_epoch; 
 
     {
         uint64_t one = 1;
@@ -407,7 +410,7 @@ void sendfile_full_sync(void *arg){
     g_slave_sr.fd  = -1;
     g_slave_sr.len = g_slave_sr.off = 0;
     fwd_collecting = 0;
-    fwd_queueing   = 1;          // �]���@�У�master_forward_to_slave ��ֱ�� return
+    fwd_queueing   = 1;          
      
 #endif
     
@@ -422,7 +425,7 @@ void sendfile_full_sync(void *arg){
     unsigned gen = bgsave_gen();
 
 #if EBPF
-    int for_repl = 0;      /* eBPF �Լ����D�l���У�g_slave_sr��������Ҫ g_ring */
+    int for_repl = 0;      
 #else
     int for_repl = 1;
 #endif
@@ -494,7 +497,7 @@ void sendfile_full_sync(void *arg){
 
 #if EBPF
 g_slave_sr.fd  = fd;
-rdma_syncing   = 1;          // �]���@�У�slave_send_func һ�MޒȦ���˳�
+rdma_syncing   = 1;          
 fwd_collecting = 1;
 if (g_slave_sr.len > g_slave_sr.off && !g_slave_sr.sending) {
     g_slave_sr.sending = 1;
@@ -868,7 +871,7 @@ int ntyco_start(Config *server_cfg, __g_rdma *g_m_rdma){
     fprintf(stderr, "[repl] FAKE SEND mode\n");
 #endif
 
-#if REPL_MODE == 1
+#if REPL_MODE == 1 || (REPL_MODE == 2 && defined(ENABLE_EMPTY_KPROBE))
     if (ringbuf_init() < 0) {
         fprintf(stderr, "ringbuf_init failed\n");
         return -1;

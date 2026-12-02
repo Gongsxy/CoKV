@@ -7,7 +7,7 @@
 #define KVS_RB_BLACK    1
 
 /*
- * ¹ücÑ¾ÖÅc hashnode_t ÏàÍ¬£ºÒ»´Î malloc
+ * ï¿½ï¿½ï¿½cï¿½Ñ¾ï¿½ï¿½c hashnode_t ï¿½ï¿½Í¬ï¿½ï¿½Ò»ï¿½ï¿½ malloc
  *   [kvs_rbnode_t][key ... '\0'][value ... '\0']
  */
 typedef struct kvs_rbnode_s {
@@ -21,12 +21,12 @@ typedef struct kvs_rbnode_s {
     int   value_len;
 
     unsigned char color;
-    uint8_t       cls;      /* ±£Áô½o slab£¬0xFF = malloc */
+    uint8_t       cls;      /* ï¿½ï¿½ï¿½ï¿½ï¿½o slabï¿½ï¿½0xFF = malloc */
 } kvs_rbnode_t;
 
 typedef struct kvs_rbtree_s {
     kvs_rbnode_t *root;
-    kvs_rbnode_t  nil;      /* ÉÚ±ø£¬Ç¶ÔÚ½Y˜‹Ñe£¬ÓÀßhÓÃ &tree->nil È¡ */
+    kvs_rbnode_t  nil;      /* ï¿½Ú±ï¿½ï¿½ï¿½Ç¶ï¿½Ú½Yï¿½ï¿½ï¿½eï¿½ï¿½ï¿½ï¿½ï¿½hï¿½ï¿½ &tree->nil È¡ */
     size_t        count;
 } kvs_rbtree_t;
 
@@ -42,5 +42,7 @@ int    kvs_rbtree_count(kvs_rbtree_t *tree);
 
 size_t kvs_rbtree_save(kvs_rbtree_t *tree, char **msg, size_t *length, uint32_t count);
 int    kvs_rbtree_save_slave(kvs_rbtree_t *tree, char **msg, size_t *length);
+int kvs_rbtree_save_vector(kvs_rbtree_t *tree, char **msg, size_t *length);
+
 
 #endif

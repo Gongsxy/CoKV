@@ -52,7 +52,6 @@ static void _arr_free_node(kvs_arrnode_t *node) {
 }
 
 
-/* 返回下標，找不到 -1 */
 static long _arr_find(kvs_array_t *inst, char *key, int key_len) {
     for (size_t i = 0; i < inst->total; i++) {
         kvs_arrnode_t *n = inst->table[i];
@@ -63,7 +62,6 @@ static long _arr_find(kvs_array_t *inst, char *key, int key_len) {
 }
 
 
-/* 新 value 不比舊的長就原地覆寫，否則換新節點。成功 0，失敗 -1 */
 static int _arr_update_value(kvs_array_t *inst, size_t idx, char *value, int value_len) {
     kvs_arrnode_t *node = inst->table[idx];
 
@@ -124,7 +122,6 @@ void kvs_array_destory(kvs_array_t *inst) {
 }
 
 
-/* 返回：0 新增，1 已存在並覆蓋，-1 新增失敗，-2 覆蓋失敗 */
 int kvs_array_set(kvs_array_t *inst, char *key, char *value, size_t key_len, size_t value_len) {
 
     if (!inst || !inst->table || !key || !value) return -1;
@@ -163,7 +160,7 @@ int kvs_array_count(kvs_array_t *inst) {
 }
 
 
-/* 返回：0 成功，-1 不存在，-2 參數錯誤 */
+
 int kvs_array_del(kvs_array_t *inst, char *key, size_t key_len) {
 
     if (!inst || !inst->table || !key) return -2;
@@ -172,14 +169,13 @@ int kvs_array_del(kvs_array_t *inst, char *key, size_t key_len) {
     if (idx < 0) return -1;
 
     _arr_free_node(inst->table[idx]);
-    inst->table[idx] = inst->table[inst->total - 1];   /* 最後一個補位 */
+    inst->table[idx] = inst->table[inst->total - 1];  
     inst->total--;
 
     return 0;
 }
 
 
-/* 返回：0 成功，1 不存在，-2 錯誤 */
 int kvs_array_mod(kvs_array_t *inst, char *key, char *value, size_t key_len, size_t value_len) {
 
     if (!inst || !inst->table || !key || !value) return -2;
@@ -192,13 +188,13 @@ int kvs_array_mod(kvs_array_t *inst, char *key, char *value, size_t key_len, siz
 }
 
 
-/* 返回：0 存在，1 不存在 */
+
 int kvs_array_exist(kvs_array_t *inst, char *key, size_t key_len) {
     return kvs_array_get(inst, key, key_len, NULL) ? 0 : 1;
 }
 
 
-/* 確保 *msg 至少有 want 位元組 */
+
 static int _arr_reserve(char **msg, size_t *length, size_t want, size_t init_cap) {
     if (*msg && *length >= want) return 0;
 
@@ -215,11 +211,6 @@ static int _arr_reserve(char **msg, size_t *length, size_t want, size_t init_cap
 }
 
 
-/*
- * 格式與 kvs_hash_save 相同：
- * [crc_total 4][pack_len 4]["V1.0" 4][count 4]
- * 每筆：[crc 4][klen 4][key][vlen 4][value]
- */
 size_t kvs_array_save(kvs_array_t *inst, char **msg, size_t *length, uint32_t count) {
 
     if (!inst || !inst->table || !msg || !length) return 0;
@@ -307,6 +298,36 @@ int kvs_array_save_slave(kvs_array_t *inst, char **msg, size_t *length) {
         fsync(fd);
         close(fd);
     }
+
+    return (int)snap_len;
+}
+
+int kvs_array_save_vector(kvs_array_t *inst, char **msg, size_t *length) {
+
+    if (!inst || !inst->table || !msg || !length) return -1;
+
+    size_t used = 0;
+
+    for (size_t i = 0; i < inst->total; i++) {
+        kvs_arrnode_t *node = inst->table[i];
+
+        size_t need = KEY_VALUE_OFF + node->key_len + KEY_VALUE_OFF + node->value_len;
+        if (_arr_reserve(msg, length, used + need, 1024 * 1024) < 0) return -1;
+
+        char *p = *msg + used;
+
+        uint32_t klen = node->key_len;
+        memcpy(p, &klen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+        memcpy(p, node->key, node->key_len); p += node->key_len;
+
+        uint32_t vlen = node->value_len;
+        memcpy(p, &vlen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+        memcpy(p, node->value, node->value_len); p += node->value_len;
+
+        used = (size_t)(p - *msg);
+    }
+
+    size_t snap_len = used;
 
     return (int)snap_len;
 }

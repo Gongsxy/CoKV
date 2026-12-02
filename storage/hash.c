@@ -432,4 +432,48 @@ int kvs_hash_save_slave(kvs_hash_t *hash, char **msg, size_t *length){
 
 }
 
+int kvs_hash_save_vector(kvs_hash_t *hash, char **msg, size_t *length){
+    if (!hash || !msg ) return -1;
 
+	char *p = *msg;
+	char *end = *msg + *length;
+	
+    int i = 0;
+    for(i = 0; i < hash->max_slots; i++){
+
+        hashnode_t *node = hash->nodes[i];
+        while(node != NULL){
+			
+			size_t need = KEY_VALUE_OFF + node->key_len + KEY_VALUE_OFF + node->value_len;
+			if (p + need > end) {
+				size_t p_offset = p - *msg;
+                size_t want = p_offset + need;
+                size_t newcap = *length ? *length : (1024 * 1024);
+                while (newcap < want) newcap += newcap / 2; 
+
+				void *ptr = realloc(*msg, newcap);
+                if (!ptr) return -1;
+				*msg    = ptr;
+				*length = newcap;
+				p       = *msg + p_offset;
+				end     = *msg + *length;
+            }
+		
+			uint32_t klen = node->key_len;
+			memcpy(p, &klen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+			memcpy(p, node->key, node->key_len); p += node->key_len;
+
+			uint32_t vlen = node->value_len;
+			memcpy(p, &vlen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+			memcpy(p, node->value, node->value_len); p += node->value_len;
+
+            node = node->next;
+        }
+
+    }
+
+	size_t snap_len = (size_t)(p - *msg); 
+
+    return (int)(snap_len);
+
+}

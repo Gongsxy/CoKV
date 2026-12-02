@@ -4,19 +4,16 @@
 #include "common.h"
 
 #define KVS_SKIP_MAX_LEVEL   32
-#define KVS_SKIP_P           0.25     /* 每層晉升機率，與 Redis 相同 */
+#define KVS_SKIP_P           0.25     
 
-/*
- * 節點一次 malloc：
- *   [kvs_sknode_t][forward[level]][key ... '\0'][value ... '\0']
- */
+
 typedef struct kvs_sknode_s {
     char    *key;
     char    *value;
     int      key_len;
     int      value_len;
 
-    uint8_t  cls;        /* 保留給 slab，0xFF = malloc */
+    uint8_t  cls;        
     uint8_t  level;
 
     struct kvs_sknode_s *forward[];
@@ -26,7 +23,7 @@ typedef struct kvs_skiplist_s {
     kvs_sknode_t *header;
     int           level;
     size_t        count;
-    uint32_t      rnd;   /* 自己的隨機數狀態，不影響全域 rand() */
+    uint32_t      rnd;   
 } kvs_skiplist_t;
 
 int    kvs_skiplist_create(kvs_skiplist_t *inst);
@@ -41,5 +38,6 @@ int    kvs_skiplist_count(kvs_skiplist_t *inst);
 
 size_t kvs_skiplist_save(kvs_skiplist_t *inst, char **msg, size_t *length, uint32_t count);
 int    kvs_skiplist_save_slave(kvs_skiplist_t *inst, char **msg, size_t *length);
+int kvs_skiplist_save_vector(kvs_skiplist_t *inst, char **msg, size_t *length);
 
 #endif

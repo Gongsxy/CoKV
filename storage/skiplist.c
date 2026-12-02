@@ -379,3 +379,32 @@ int kvs_skiplist_save_slave(kvs_skiplist_t *inst, char **msg, size_t *length) {
 
     return (int)snap_len;
 }
+
+int kvs_skiplist_save_vector(kvs_skiplist_t *inst, char **msg, size_t *length) {
+
+    if (!inst || !inst->header || !msg || !length) return -1;
+
+    size_t used = 0;
+
+    for (kvs_sknode_t *node = inst->header->forward[0]; node; node = node->forward[0]) {
+
+        size_t need = KEY_VALUE_OFF + node->key_len + KEY_VALUE_OFF + node->value_len;
+        if (_sk_reserve(msg, length, used + need, 1024 * 1024) < 0) return -1;
+
+        char *p = *msg + used;
+
+        uint32_t klen = node->key_len;
+        memcpy(p, &klen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+        memcpy(p, node->key, node->key_len); p += node->key_len;
+
+        uint32_t vlen = node->value_len;
+        memcpy(p, &vlen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+        memcpy(p, node->value, node->value_len); p += node->value_len;
+
+        used = (size_t)(p - *msg);
+    }
+
+    size_t snap_len = used;
+
+    return (int)snap_len;
+}

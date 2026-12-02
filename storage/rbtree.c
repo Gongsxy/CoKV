@@ -560,3 +560,34 @@ int kvs_rbtree_save_slave(kvs_rbtree_t *tree, char **msg, size_t *length) {
 
     return (int)snap_len;
 }
+
+int kvs_rbtree_save_vector(kvs_rbtree_t *tree, char **msg, size_t *length) {
+
+    if (!tree || !msg || !length) return -1;
+
+    size_t used = 0;
+    kvs_rbnode_t *nil  = RB_NIL(tree);
+    kvs_rbnode_t *node = (tree->root == nil) ? nil : _rb_minimum(tree, tree->root);
+
+    for (; node != nil; node = _rb_successor(tree, node)) {
+
+        size_t need = KEY_VALUE_OFF + node->key_len + KEY_VALUE_OFF + node->value_len;
+        if (_rb_reserve(msg, length, used + need, 1024 * 1024) < 0) return -1;
+
+        char *p = *msg + used;
+
+        uint32_t klen = node->key_len;
+        memcpy(p, &klen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+        memcpy(p, node->key, node->key_len); p += node->key_len;
+
+        uint32_t vlen = node->value_len;
+        memcpy(p, &vlen, KEY_VALUE_OFF); p += KEY_VALUE_OFF;
+        memcpy(p, node->value, node->value_len); p += node->value_len;
+
+        used = (size_t)(p - *msg);
+    }
+
+    size_t snap_len = used;
+
+    return (int)snap_len;
+}
